@@ -327,6 +327,97 @@ class LabSmartTests(unittest.TestCase):
         rows = self.req('/equipment?q=PERSIST-001')[1]
         self.assertEqual(len(rows), 1)
 
+    # --- Regression tests for fixed bugs -------------------------------------------------
+
+    def register_and_login(self, email, first_name='Бат', user_type='student'):
+        payload = {
+            'first_name': first_name, 'last_name': 'Тест', 'email': email,
+            'password': 'StrongPass123!', 'confirm': 'StrongPass123!',
+            'user_type': user_type, 'organization': 'LabSmart',
+        }
+        self.assertEqual(self.req('/register', 'POST', payload)[0], 201)
+        self.csrf = ''
+        return self.login(email, 'StrongPass123!')
+
+    def due(self, days=1):
+        return (datetime.now(timezone.utc) + timedelta(days=days)).isoformat().replace('+00:00', 'Z')
+
+    def test_22_students_only_see_their_own_loans(self):
+        # Two students sharing a first name must not see each other's loans.
+        self.register_and_login('same-name-a@example.com', first_name='Bold')
+        eq = self.req('/equipment?status=available')[1][0]
+        code, loan = self.req('/loans', 'POST', {'equipment_id': eq['id'], 'due_at': self.due()})
+        self.assertEqual(code, 201)
+        self.client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        self.register_and_login('same-name-b@example.com', first_name='Bold')
+        self.assertFalse(any(r['id'] == loan['id'] for r in self.req('/loans')[1]))
+        # And cannot return it either.
+        self.assertEqual(self.req(f'/loans/{loan["id"]}/return', 'POST', {'return_condition': 'Сайн'})[0], 403)
+
+    def test_23_student_cannot_read_audit_history(self):
+        self.login('viewer', 'LabViewer2026!')
+        eid = self.req('/equipment')[1][0]['id']
+        self.assertEqual(self.req(f'/equipment/{eid}/history')[0], 403)
+        self.assertEqual(self.req(f'/audit/{eid}')[0], 403)
+
+    def test_24_repeated_ml_runs_do_not_duplicate_predictions(self):
+        self.login()
+        self.assertEqual(self.req('/ml/run', 'POST', {})[0], 200)
+        first = self.req('/predictions')[1]
+        self.assertEqual(self.req('/ml/run', 'POST', {})[0], 200)
+        second = self.req('/predictions')[1]
+        keys = [(p['session_id'], p['equipment_name']) for p in second]
+        self.assertEqual(len(keys), len(set(keys)))
+        self.assertEqual(len(first), len(second))
+        recs = self.req('/recommendations')[1]
+        self.assertEqual(len(recs), len({r['prediction_id'] for r in recs}))
+        self.assertEqual(len(recs), len(second))
+
+    def test_25_maintenance_cannot_be_completed_twice(self):
+        self.login()
+        eq = self.req('/equipment?status=available')[1][0]
+        _, created = self.req('/maintenance', 'POST', {'equipment_id': eq['id'], 'issue': 'Давхар шалгалт'})
+        self.assertEqual(self.req(f'/maintenance/{created["id"]}', 'PUT', {'outcome': 'OK'})[0], 200)
+        self.assertEqual(self.req(f'/maintenance/{created["id"]}', 'PUT', {'outcome': 'OK'})[0], 409)
+        self.assertEqual(self.req('/maintenance', 'POST', {'equipment_id': eq['id'], 'issue': 'x', 'scheduled_at': 'not-a-date'})[0], 400)
+
+    def test_26_status_changes_respect_open_loans(self):
+        self.login()
+        code, created = self.req('/equipment', 'POST', self.equipment_payload('LOANGUARD-1'))
+        self.assertEqual(code, 201)
+        eid = created['id']
+        # in_use can only come from a real loan.
+        self.assertEqual(self.req(f'/equipment/{eid}', 'PUT', dict(self.equipment_payload('LOANGUARD-1'), status='in_use'))[0], 400)
+        _, loan = self.req('/loans', 'POST', {'equipment_id': eid, 'due_at': self.due()})
+        # While loaned out, the asset cannot be flipped back to available or sent to maintenance.
+        self.assertEqual(self.req(f'/equipment/{eid}', 'PUT', dict(self.equipment_payload('LOANGUARD-1'), status='available'))[0], 409)
+        self.assertEqual(self.req('/maintenance', 'POST', {'equipment_id': eid, 'issue': 'x'})[0], 409)
+        self.assertEqual(self.req(f'/loans/{loan["id"]}/return', 'POST', {'return_condition': 'Сайн'})[0], 200)
+
+    def test_27_checkout_cannot_exceed_approved_qty(self):
+        self.login('viewer', 'LabViewer2026!')
+        session = self.req('/sessions')[1][-1]
+        _, created = self.req('/requests', 'POST', {'session_id': session['id'], 'equipment_name': 'Микроскоп', 'requested_qty': 1})
+        viewer_client, viewer_csrf = self.client, self.csrf
+        self.client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        self.csrf = ''
+        self.login()
+        self.assertEqual(self.req(f'/requests/{created["id"]}/status', 'POST', {'status': 'approved', 'approved_qty': 1})[0], 200)
+        # A second decision on the same request is rejected.
+        self.assertEqual(self.req(f'/requests/{created["id"]}/status', 'POST', {'status': 'rejected'})[0], 409)
+        # Two available assets for the student to try.
+        ids = [self.req('/equipment', 'POST', self.equipment_payload(f'APPR-{i}'))[1]['id'] for i in range(2)]
+        self.client, self.csrf = viewer_client, viewer_csrf
+        self.assertEqual(self.req('/loans', 'POST', {'equipment_id': ids[0], 'due_at': self.due(), 'request_id': created['id']})[0], 201)
+        self.assertEqual(self.req('/loans', 'POST', {'equipment_id': ids[1], 'due_at': self.due(), 'request_id': created['id']})[0], 409)
+
+    def test_28_unknown_paths_and_rate_limits(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(self.base + '/favicon.ico', timeout=2)
+        self.assertEqual(ctx.exception.code, 404)
+        codes = [self.req('/password-reset', 'POST', {'email': f'spam{i}@example.com'})[0] for i in range(8)]
+        self.assertIn(429, codes)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
