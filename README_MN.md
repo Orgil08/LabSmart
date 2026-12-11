@@ -6,11 +6,20 @@
 ## Ажиллуулах
 1. ZIP файлыг бүхэлд нь задална. Python 3.10+ хэрэгтэй.
 2. Бүрэн ML batch ажиллуулахад `pandas` болон `scikit-learn` суусан байх шаардлагатай. Жишээ:
-   `python -m pip install pandas scikit-learn`
+   `python -m pip install -r requirements.txt`
 3. Windows: `START_WINDOWS.bat` эсвэл `cd app && py -3 server.py --demo`.
 4. macOS/Linux: `sh START_MAC_LINUX.sh`.
 5. Хөтөчөөр `http://127.0.0.1:8000` нээнэ.
 6. Зогсоохдоо terminal дээр `Ctrl+C`.
+
+Нэмэлт тохиргоо: `--host` / `LAB_HOST` (анхдагч `127.0.0.1`), `--port` / `LAB_PORT` (анхдагч `8000`), `LAB_DB` (SQLite файлын зам). Дэлгэрэнгүйг `.env.example`-ээс харна уу.
+
+### Docker
+```text
+docker build -t labsmart .
+docker run -p 8000:8000 -v labsmart-data:/data labsmart
+```
+Контейнер `0.0.0.0` дээр сонсож, өгөгдлийг `/data/lab.db` volume-д хадгална. Анх ажиллахад үүссэн админ нууц үг `docker logs` дээр хэвлэгдэнэ.
 
 ML сангууд байхгүй үед систем үндсэн үйл ажиллагааг зогсоохгүй, дүрмийн `rule_fallback` ашиглана.
 
@@ -68,8 +77,10 @@ Batch нь дараах аргуудыг benchmark хэлбэрээр хадга
 python test_system.py
 ```
 
-Одоогийн suite нь тусдаа түр SQLite сан дээр **21 integration test** ажиллуулж:
+Одоогийн suite нь тусдаа түр SQLite сан дээр **28 integration test** ажиллуулж:
 login, registration, role restriction, CRUD, search/filter, loan/return, request approval/QR checkout, ML batch/model comparison, recommendation, maintenance, reports, audit, notifications, settings, profile/onboarding, CSRF, logout болон restart persistence урсгалыг шалгана.
+Мөн засагдсан алдаануудын regression тест (бусдын олголт харагдах, давхар таамаг, засвар давхар дуусгах, олголттой төхөөрөмжийн төлөв, батлагдсан тооноос хэтрэх, rate limit) багтсан.
+`scikit-learn` суугаагүй үед ч бүх тест давна (дүрмийн baseline-ийг үнэлж `model_runs`-д бичнэ).
 
 JavaScript syntax (`node --check`) болон Python syntax (`py_compile`) мөн шалгана.
 

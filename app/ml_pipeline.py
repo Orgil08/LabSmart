@@ -12,6 +12,11 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+# Minimum history rows for a chronological train/test evaluation at all, and for
+# fitting the ML candidates (which also need an inner validation split).
+MIN_ROWS_FOR_EVAL = 6
+MIN_ROWS_FOR_ML = 18
+
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -69,6 +74,14 @@ def _add_history_features(rows):
     return enriched
 
 
+def _chronological_split(n_rows: int) -> int | None:
+    """Index separating train (earlier) from test (later) rows, or None if too few."""
+    if n_rows < MIN_ROWS_FOR_EVAL:
+        return None
+    split = max(min(12, n_rows - 1), int(n_rows * 0.8))
+    return min(split, n_rows - 1)
+
+
 def _rule_prediction_for_future(session, name, history):
     matching = [dict(r) for r in history if r["equipment_name"] == name]
     template = matching[-1] if matching else {
@@ -92,24 +105,37 @@ def run_batch(db_path: str | Path):
         upcoming = db.execute("SELECT * FROM lab_sessions WHERE start_at>=? ORDER BY start_at", (cutoff,)).fetchall()
         horizon_row = db.execute("SELECT value FROM app_settings WHERE key='prediction_horizon_days'").fetchone()
         horizon_days = int(horizon_row[0]) if horizon_row else 7
-        data_version = f"demand-{now.strftime('%Y%m%d%H%M%S')}"
+        # Microseconds keep two quick consecutive runs from colliding on the
+        # (session, type, model_version, data_version) unique index.
+        data_version = f"demand-{now.strftime('%Y%m%d%H%M%S%f')}"
 
         enriched = _add_history_features(hist)
         equipment_types = sorted({r["equipment_name"] for r in enriched})
         if not equipment_types:
             equipment_types = sorted({r["name"] for r in db.execute("SELECT DISTINCT name FROM equipment WHERE status <> 'retired'")})
 
-        if not upcoming:
-            return {"model_name": "Rule fallback", "predictions": 0, "note": "Ирээдүйн session алга."}
-
         metrics = {}
         selected_name = "Rule baseline"
         selected_model = None
         selected_feature_cols = None
         selection_note = "Түүх хүрэлцээгүй тул дүрмийн суурь тооцоо ашигласан."
-        split = None
+        split = _chronological_split(len(enriched))
+        status = "fallback"
 
-        if len(enriched) >= 18:
+        # The rule baseline needs no third-party libraries, so it is always
+        # evaluated on the same chronological test window as the ML models.
+        if split is not None:
+            test_rows_list = enriched[split:]
+            metrics["Rule baseline"] = _metrics(
+                [float(r["requested_qty"]) for r in test_rows_list],
+                [_rule_predict_row(r) for r in test_rows_list],
+            )
+            selection_note = (
+                f"ML загвар ашиглах түүх хүрэлцээгүй ({len(enriched)} мөр) тул дүрмийн суурь тооцоо ашигласан. "
+                f"Сүүлийн {len(test_rows_list)} мөр дээр шалгав."
+            )
+
+        if len(enriched) >= MIN_ROWS_FOR_ML:
             try:
                 import pandas as pd
                 from sklearn.compose import ColumnTransformer
@@ -120,9 +146,6 @@ def run_batch(db_path: str | Path):
                 from sklearn.preprocessing import OneHotEncoder
 
                 frame, feature_cols = _features(enriched)
-                split = max(12, int(len(frame) * 0.8))
-                if split >= len(frame):
-                    split = len(frame) - 1
                 train = frame.iloc[:split]
                 test = frame.iloc[split:]
                 cat = ["course", "equipment_name"]
@@ -151,8 +174,6 @@ def run_batch(db_path: str | Path):
                     ]),
                 }
                 y = test["requested_qty"].astype(float).tolist()
-                rule_pred = [_rule_predict_row(dict(r)) for r in test.to_dict("records")]
-                metrics["Rule baseline"] = _metrics(y, rule_pred)
 
                 # Validation for model choice, then final test metric for reporting.
                 val_split = max(8, int(len(train) * 0.8))
@@ -181,20 +202,35 @@ def run_batch(db_path: str | Path):
                     f"validation дээр {selected_name}-ийг сонгосон. Сүүлийн {len(test)} мөрийг эцсийн шалгалтад ашиглав."
                 )
                 selected_feature_cols = feature_cols
+                status = "success"
+            except ImportError as exc:
+                selection_note = (
+                    f"pandas/scikit-learn суугаагүй тул дүрмийн fallback ашигласан ({exc.name}). "
+                    "Бүрэн ML харьцуулалтад: pip install -r requirements.txt"
+                )
+                selected_name = "Rule baseline"
+                selected_model = None
+                selected_feature_cols = None
             except Exception as exc:
                 selection_note = f"ML загварууд ажиллах боломжгүй тул дүрмийн fallback ашигласан: {str(exc)[:160]}"
+                # Drop partial ML metrics so a half-finished comparison is not reported.
+                metrics = {k: v for k, v in metrics.items() if k == "Rule baseline"}
                 selected_name = "Rule baseline"
                 selected_model = None
                 selected_feature_cols = None
 
-        # Persist run records separately for transparent comparison.
-        train_rows = split or 0
+        # Persist run records separately for transparent comparison. A run is
+        # always recorded, even with no test metrics, so the UI can show why.
+        train_rows = split or len(enriched)
         test_rows = len(enriched) - split if split else 0
+        if not metrics:
+            metrics["Rule baseline"] = (None, None, None)
         for model_name, (mae, rmse, bias) in metrics.items():
             note = selection_note if model_name == selected_name else "Туршилтын харьцуулалтын үзүүлэлт; test set-ийг нэг удаа ашиглав."
             db.execute(
                 "INSERT INTO model_runs(generated_at,forecast_cutoff,data_version,model_name,train_rows,test_rows,mae,rmse,bias,status,note) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                (cutoff, cutoff, data_version, model_name, train_rows, test_rows, mae, rmse, bias, "success", note),
+                (cutoff, cutoff, data_version, model_name, train_rows, test_rows, mae, rmse, bias,
+                 status if model_name == selected_name else "success", note),
             )
 
         selected_metrics = metrics.get(selected_name)
@@ -202,13 +238,17 @@ def run_batch(db_path: str | Path):
         error_band = max(1, round(selected_mae if selected_mae is not None else 1.0))
         inserted = 0
 
+        history_by_type = {name: [r for r in enriched if r["equipment_name"] == name] for name in equipment_types}
+        available_by_type = {
+            r["name"]: r["n"] for r in db.execute("SELECT name, COUNT(*) n FROM equipment WHERE status='available' GROUP BY name")
+        }
         for session in upcoming:
             start = datetime.fromisoformat(session["start_at"].replace("Z", "+00:00"))
             days_until = (start - now).total_seconds() / 86400
             if days_until > horizon_days:
                 continue
             for name in equipment_types:
-                matching_hist = [dict(r) for r in enriched if r["equipment_name"] == name]
+                matching_hist = history_by_type[name]
                 last = matching_hist[-1] if matching_hist else None
                 lag = int(last["requested_qty"]) if last else 0
                 roll = sum(int(x["requested_qty"]) for x in matching_hist[-3:]) / min(3, len(matching_hist)) if matching_hist else 0.0
@@ -225,6 +265,7 @@ def run_batch(db_path: str | Path):
                     "rolling_mean_3": roll,
                 }
                 if selected_model is not None and selected_feature_cols:
+                    import pandas as pd
                     input_frame = pd.DataFrame([row])
                     raw = float(selected_model.predict(input_frame[selected_feature_cols])[0])
                     method = selected_name
@@ -242,7 +283,7 @@ def run_batch(db_path: str | Path):
                     (session["id"], name, raw, processed, low, high, cutoff, cutoff, horizon_days, method, version, data_version, len(matching_hist)),
                 )
                 pid = cur.lastrowid
-                available = db.execute("SELECT COUNT(*) FROM equipment WHERE name=? AND status='available'", (name,)).fetchone()[0]
+                available = available_by_type.get(name, 0)
                 shortage = max(0, processed - available)
                 priority = "critical" if shortage >= 3 else "high" if shortage > 0 else "low"
                 if shortage > 0:
