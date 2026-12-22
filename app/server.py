@@ -7,6 +7,9 @@ forecast/recommendation features described by the accompanying project guides.
 from __future__ import annotations
 
 import argparse
+import planning
+import services
+from operations import Sessions
 import hashlib
 import hmac
 import json
@@ -27,7 +30,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get("LAB_DB", str(ROOT / "data" / "lab.db")))
 SESSION_TTL = 8 * 3600
-SESSIONS: dict[str, dict] = {}
+SESSIONS = Sessions(os.getenv("LAB_REDIS_URL"))
 FAILURES: dict[str, list[float]] = {}
 REGISTRATIONS: dict[str, list[float]] = {}
 RESETS: dict[str, list[float]] = {}
@@ -131,8 +134,7 @@ def prune_state():
     """Drop expired sessions and stale rate-limit entries so memory stays bounded."""
     now = time.time()
     with STATE_LOCK:
-        for token in [t for t, item in SESSIONS.items() if item["expires"] < now]:
-            SESSIONS.pop(token, None)
+        SESSIONS.prune(now)
         for bucket in (FAILURES, REGISTRATIONS, RESETS):
             for key in [k for k, v in bucket.items() if not v or v[-1] < now - 3600]:
                 bucket.pop(key, None)
@@ -401,6 +403,13 @@ def initialize(demo=False):
         db.execute("PRAGMA journal_mode=WAL")
         db.executescript((ROOT / "schema.sql").read_text(encoding="utf-8"))
         migrate_schema(db)
+        services.setup(db)
+        for table, col, spec in [('lab_sessions','revised_at',"TEXT NOT NULL DEFAULT ''"),
+                                 ('requests','demo','INTEGER NOT NULL DEFAULT 0')]:
+            if col not in {r[1] for r in db.execute(f"PRAGMA table_info({table})")}:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {spec}")
+        db.execute("CREATE INDEX IF NOT EXISTS session_window ON lab_sessions(start_at,end_at)")
+        db.execute("CREATE INDEX IF NOT EXISTS request_by_name ON requests(equipment_name,status,session_id)")
         count = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         if count == 0:
             admin_pw = "LabAdmin2026!" if demo else secrets.token_urlsafe(15)
@@ -472,7 +481,7 @@ def seed_demo(db):
             for name, base_qty in [("Дижитал осциллоскоп", 5), ("Мультиметр", 6), ("Лабораторийн тэжээлийн блок", 4)]:
                 qty = max(1, base_qty + ((s[0] + len(name)) % 4) - 1)
                 db.execute(
-                    "INSERT INTO requests(session_id,equipment_name,requested_qty,approved_qty,issued_qty,unmet_qty,requested_by) VALUES(?,?,?,?,?,?,?)",
+                    "INSERT INTO requests(session_id,equipment_name,requested_qty,approved_qty,issued_qty,unmet_qty,requested_by,demo) VALUES(?,?,?,?,?,?,?,1)",
                     (s[0], name, qty, qty, min(qty, 4 if name == "Мультиметр" else qty), max(0, qty - min(qty, 4 if name == "Мультиметр" else qty)), uid),
                 )
 
@@ -593,7 +602,7 @@ class Handler(BaseHTTPRequestHandler):
     def json_body(self):
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if size < 0 or size > 100_000:
+            if size < 0 or size > (1_500_000 if urlsplit(self.path).path in ("/api/sessions", "/api/damage") else 100_000):
                 raise Error(413, "Өгөгдөл хэт том байна.")
             raw = self.rfile.read(size)
             data = json.loads(raw or b"{}")
@@ -646,12 +655,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def dispatch(self):
         path = urlsplit(self.path).path
+        if self.command == "GET" and path in ("/workspace.js","/workspace.css","/manifest.webmanifest","/icon.svg","/sw.js","/scanner.js"):
+            types = {".js":"text/javascript",".css":"text/css",".webmanifest":"application/manifest+json",".svg":"image/svg+xml"}
+            file = ROOT / "static" / path[1:]
+            if not file.is_file():
+                raise Error(404, "Файл олдсонгүй.")
+            return self.send(200,file.read_bytes(),content_type=types[file.suffix])
         if self.command == "GET" and path in ("/", "/app.js", "/style.css"):
             name = {"/": "index.html", "/app.js": "app.js", "/style.css": "style.css"}[path]
             typ = {"index.html": "text/html", "app.js": "text/javascript", "style.css": "text/css"}[name]
             return self.send(200, (ROOT / "static" / name).read_bytes(), content_type=f"{typ}; charset=utf-8")
         if not path.startswith("/api/"):
             raise Error(404, "Хүссэн хуудас эсвэл үйлчилгээ олдсонгүй.")
+
+        if path == "/api/ready" and self.command == "GET":
+            with connect() as db:
+                db.execute("SELECT id FROM equipment LIMIT 1").fetchone()
+            if SESSIONS.cache is not None:
+                SESSIONS.cache.ping()
+            return self.send(200, {"ok":True})
 
         # Public catalog for the welcome page.
         if self.command == "GET" and path == "/api/public/equipment":
@@ -663,6 +685,16 @@ class Handler(BaseHTTPRequestHandler):
                 rows = [r for r in rows if term in " ".join(str(r[k]) for k in ("code", "name", "category", "location")).casefold()]
             return self.send(200, rows)
 
+        if path == "/api/mail-confirm" and self.command == "POST":
+            if not self.origin_ok() or self.headers.get_content_type() != "application/json":
+                raise Error(400, "Хүсэлт буруу.")
+            with connect() as db:
+                uid, purpose = services.redeem(db, self.json_body(), password_hash)
+                log_event(db, uid, "И-мэйл баталгаажуулалт", "user", uid, purpose)
+            if purpose == "reset":
+                with STATE_LOCK:
+                    SESSIONS.revoke(uid)
+            return self.send(200, {"ok":True})
         if path == "/api/password-reset" and self.command == "POST":
             if not self.origin_ok():
                 raise Error(403, "Хүсэлтийн эх сурвалж буруу байна.")
@@ -697,7 +729,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/dashboard" and self.command == "GET":
             return self.dashboard(s)
         if path == "/api/equipment" and self.command == "GET":
-            return self.list_equipment()
+            return self.list_equipment(s)
         if path == "/api/equipment" and self.command == "POST":
             self.require("manage_equipment")
             return self.create_equipment(s)
@@ -711,7 +743,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.update_equipment(s, eid)
         if path.startswith("/api/equipment/") and self.command == "GET":
             eid = self.path_id(path)
-            return self.equipment_detail(eid)
+            return self.equipment_detail(eid, s)
         if path == "/api/loans" and self.command == "GET":
             return self.list_loans(s)
         if path == "/api/loans" and self.command == "POST":
@@ -731,6 +763,88 @@ class Handler(BaseHTTPRequestHandler):
             self.require("requests")
             rid = self.path_id(path, suffix="/status")
             return self.update_request_status(s, rid)
+        if path in ("/api/schedule.xlsx", "/api/inventory.xlsx") and self.command == "GET":
+            self.require("reports")
+            with connect() as db:
+                if path.endswith("schedule.xlsx"):
+                    headers = services.HEADERS
+                    rows = db.execute("SELECT " + ",".join(headers) + " FROM lab_sessions WHERE status<>'cancelled' ORDER BY start_at")
+                else:
+                    headers = ("id","name","code","location","status","uses","repairs","reports","score")
+                    rows = [list(row.values()) for row in services.health(db)]
+                return self.send(200, services.workbook(headers,rows), content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        if path == "/api/availability" and self.command == "GET":
+            q = parse_qs(urlsplit(self.path).query)
+            name = clean(q.get("name", [""])[0], 120, True)
+            start = parse_iso(q.get("start", [""])[0])
+            end = parse_iso(q.get("end", [""])[0])
+            if end <= start or end <= utc_now():
+                raise Error(400,"Цагийн интервалыг шалгана уу.")
+            with connect() as db:
+                free = planning.free_units(db,name,iso_utc(start),iso_utc(end))
+            return self.send(200,{"free":free})
+        if path == "/api/health-scores" and self.command == "GET":
+            self.require("reports")
+            with connect() as db:
+                return self.send(200,list(services.health(db)))
+        if path == "/api/damage" and self.command == "POST":
+            data = self.json_body()
+            eid = safe_int(data.get("id"),0)
+            note = clean(data.get("note"),500,True)
+            photo = services.photo(data.get("photo"))
+            with connect() as db:
+                if not db.execute("SELECT 1 FROM equipment WHERE id=?",(eid,)).fetchone():
+                    raise Error(404,"Төхөөрөмж олдсонгүй.")
+                key = db.execute("INSERT INTO damage_reports(equipment_id,reporter,note,photo) VALUES(?,?,?,?)",
+                                 (eid,s["id"],note,photo)).lastrowid
+                log_event(db,s["id"],"Гэмтэл мэдээлсэн","equipment",eid,note)
+            return self.send(201,{"id":key})
+        if path == "/api/damage" and self.command == "GET":
+            self.require("maintenance")
+            with connect() as db:
+                return self.send(200,[dict(r) for r in db.execute("""SELECT d.id,e.code,d.note,d.created_at,d.photo IS NOT NULL photo
+                    FROM damage_reports d JOIN equipment e ON e.id=d.equipment_id ORDER BY d.id DESC LIMIT 100""")])
+        asset = re.fullmatch(r"/api/(label|damage-photo)/([0-9]{1,10})",path)
+        if asset and self.command == "GET":
+            self.require("maintenance")
+            with connect() as db:
+                if asset[1]=="label":
+                    row = db.execute("SELECT code FROM equipment WHERE id=?",(asset[2],)).fetchone()
+                    if row:
+                        return self.send(200,services.qr(row[0]),content_type="image/svg+xml")
+                if asset[1]=="damage-photo":
+                    row = db.execute("SELECT photo FROM damage_reports WHERE id=?",(asset[2],)).fetchone()
+                    if row and row[0]:
+                        return self.send(200,row[0],content_type="image/jpeg")
+            raise Error(404,"Зураг олдсонгүй.")
+        if path == "/api/count" and self.command == "POST":
+            self.require("maintenance")
+            code = clean(self.json_body().get("code"),120,True)
+            with connect() as db:
+                item = db.execute("SELECT id FROM equipment WHERE code=?", (code,)).fetchone()
+                if not item:
+                    raise Error(404,"Төхөөрөмж олдсонгүй.")
+                log_event(db,s["id"],"Тооллого","equipment",item[0],code)
+            return self.send(200,{"ok":True})
+        match = re.fullmatch(r"/api/sessions(?:/([1-9][0-9]{0,9})(/cancel)?)?", path)
+        if match and self.command in ("POST", "PUT"):
+            self.require("maintenance")
+            sid = int(match[1] or 0)
+            action = 'cancel' if match[2] else 'edit' if sid else 'create'
+            if (action == 'edit') != (self.command == 'PUT'):
+                raise Error(405, "Үйлдэл буруу.")
+            data = self.json_body()
+            if action == 'create' and 'xlsx' in data:
+                data = {'rows': services.spreadsheet(data['xlsx'], data.get('offset',480))}
+            with connect() as db:
+                ids = planning.save(db, action, sid, data, iso_utc())
+                for key in ids:
+                    log_event(db, s["id"], "Хуваарь " + action, "session", key, "")
+            return self.send(200 if sid else 201, {"ids": ids})
+        if path == "/api/comparison" and self.command == "GET":
+            self.require("ml")
+            with connect() as db:
+                return self.send(200, planning.comparison(db))
         if path == "/api/sessions" and self.command == "GET":
             self.require("requests")
             return self.list_sessions()
@@ -807,7 +921,8 @@ class Handler(BaseHTTPRequestHandler):
             db.execute("INSERT INTO password_reset_requests(email,status) VALUES(?,?)", (email, "pending"))
             # Keep the public response generic, while preserving an auditable admin-side record.
             log_event(db, None, "Нууц үг сэргээх хүсэлт", "security", None, "email_registered=" + ("1" if exists else "0"))
-            if exists:
+            mail_token = services.issue(db, exists["id"], email, "reset") if exists else None
+            if exists and not mail_token:
                 admins = [r["id"] for r in db.execute("SELECT id FROM users WHERE role='admin'").fetchall()]
                 fp_base = f"password-reset:{email}:{datetime.now(timezone.utc).date()}"
                 for admin_id in admins:
@@ -815,7 +930,9 @@ class Handler(BaseHTTPRequestHandler):
                         "INSERT OR IGNORE INTO notifications(user_id,kind,title,message,severity,fingerprint,entity_type) VALUES(?,?,?,?,?,?,?)",
                         (admin_id, "security", "Нууц үг сэргээх хүсэлт", "Хэрэглэгч нууц үгээ сэргээх хүсэлт илгээлээ. Захиргааны сувгаар баталгаажуулна уу.", "info", fp_base + f":{admin_id}", "security"),
                     )
-        return self.send(200, {"ok": True, "message": "Хэрэв энэ и-мэйл бүртгэлтэй бол сэргээх дараагийн алхмыг админ баталгаажуулна."})
+        services.deliver(email, mail_token, "reset")
+        note = "холбоос илгээнэ." if services.mail_enabled() else "админ хүсэлтийг хянана."
+        return self.send(200, {"ok":True,"message":"Хэрэв энэ и-мэйл бүртгэлтэй бол " + note})
 
     def register(self, data):
         first_name = clean(data.get("first_name"), 80, True)
@@ -841,8 +958,11 @@ class Handler(BaseHTTPRequestHandler):
             username = next_username(db, email)
             db.execute(
                 "INSERT INTO users(username,password,role,first_name,last_name,email,organization,user_type,onboarded) VALUES(?,?,?,?,?,?,?,?,0)",
-                (username, password_hash(password), "viewer", first_name, last_name, email, organization, role),
+                (username, password_hash(password), "viewer", first_name, last_name, email, organization, "student"),
             )
+            uid = db.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone()[0]
+            mail_token = services.issue(db, uid, email, "verify")
+        services.deliver(email, mail_token, "verify")
         return self.send(201, {"ok": True, "username": username, "message": "Бүртгэл амжилттай үүслээ."})
 
     def login(self, data):
@@ -887,7 +1007,7 @@ class Handler(BaseHTTPRequestHandler):
         s["user"] = row
         return self.send(200, public_user(row))
 
-    def list_equipment(self):
+    def list_equipment(self, s):
         q = parse_qs(urlsplit(self.path).query)
         term = q.get("q", [""])[0].casefold().strip()
         category = q.get("category", [""])[0]
@@ -896,7 +1016,7 @@ class Handler(BaseHTTPRequestHandler):
         available_only = q.get("available", [""])[0] == "1"
         with connect() as db:
             rows = [dict(r) for r in db.execute("SELECT * FROM equipment ORDER BY id DESC")]
-            open_loans = {r["equipment_id"]: dict(r) for r in db.execute("SELECT id,equipment_id,borrower,issued_at,due_at FROM loans WHERE returned_at IS NULL")}
+            open_loans = {r["equipment_id"]: dict(r) for r in db.execute("SELECT id,equipment_id,borrower,issued_at,due_at FROM loans WHERE returned_at IS NULL AND (? OR issued_by=?)",(s["role"]!="student",s["id"]))}
         for r in rows:
             r["display_status"] = {"available": "available", "in_use": "in_use", "maintenance": "maintenance", "damaged": "damaged", "lost": "lost", "retired": "retired"}.get(r["status"], r["status"])
             r["current_borrower"] = open_loans.get(r["id"], {}).get("borrower")
@@ -914,12 +1034,12 @@ class Handler(BaseHTTPRequestHandler):
             rows = [r for r in rows if r["available"]]
         return self.send(200, rows)
 
-    def equipment_detail(self, eid):
+    def equipment_detail(self, eid, s):
         with connect() as db:
             item = db.execute("SELECT * FROM equipment WHERE id=?", (eid,)).fetchone()
             if not item:
                 raise Error(404, "Төхөөрөмж олдсонгүй.")
-            loan = db.execute("SELECT id,borrower,issued_at,due_at,return_condition FROM loans WHERE equipment_id=? AND returned_at IS NULL ORDER BY id DESC LIMIT 1", (eid,)).fetchone()
+            loan = db.execute("SELECT id,borrower,issued_at,due_at,return_condition FROM loans WHERE equipment_id=? AND returned_at IS NULL AND (? OR issued_by=?) ORDER BY id DESC LIMIT 1", (eid,s["role"]!="student",s["id"])).fetchone()
             use_count = db.execute("SELECT COUNT(*) FROM loans WHERE equipment_id=?", (eid,)).fetchone()[0]
             maintenance_count = db.execute("SELECT COUNT(*) FROM maintenance WHERE equipment_id=?", (eid,)).fetchone()[0]
         return self.send(200, {**dict(item), "current_loan": dict(loan) if loan else None, "usage_count": use_count, "maintenance_count": maintenance_count})
@@ -936,6 +1056,8 @@ class Handler(BaseHTTPRequestHandler):
         if status not in STATUSES:
             raise Error(400, "Төлөв буруу байна.")
         with connect() as db:
+            if status == 'in_use':
+                raise Error(400, "Ашиглаж буй төлөвийг олголтоор тогтооно.")
             cur = db.execute("INSERT INTO equipment(code,name,category,location,serial,status,notes,updated_at) VALUES(?,?,?,?,?,?,?,CURRENT_TIMESTAMP)", (code, name, category, location, serial, status, notes))
             eid = cur.lastrowid
             db.execute("INSERT INTO audit(equipment_id,user_id,action,detail) VALUES(?,?,?,?)", (eid, s["id"], "Нэмсэн", json.dumps({"code": code, "name": name}, ensure_ascii=False)))
@@ -1011,6 +1133,13 @@ class Handler(BaseHTTPRequestHandler):
                     raise Error(409, "Энэ хүсэлт батлагдаагүй байна.")
                 if request["issued_qty"] >= request["approved_qty"]:
                     raise Error(409, "Энэ хүсэлтийн зөвшөөрөгдсөн хэмжээг ашигласан байна.")
+                if request["equipment_name"] != item["name"]:
+                    raise Error(409, "Зөвшөөрсөн төхөөрөмжийн төрөл зөрж байна.")
+                slot = db.execute("SELECT * FROM lab_sessions WHERE id=?", (request["session_id"],)).fetchone()
+                if slot["end_at"] <= iso_utc() or slot["status"] == "cancelled":
+                    raise Error(409, "Захиалгын хугацаа дууссан.")
+            if not planning.free_units(db, item["name"], iso_utc(), iso_utc(due_dt), 1, request_id):
+                raise Error(409, "Энэ хугацаанд бусад хичээлийн захиалгатай байна.")
             borrower = " ".join(x for x in [s["user"]["last_name"], s["user"]["first_name"]] if x).strip() or s["user"]["username"]
             cur = db.execute("INSERT INTO loans(equipment_id,borrower,issued_by,issued_at,due_at,request_id) VALUES(?,?,?,?,?,?)", (eid, borrower, s["id"], iso_utc(), iso_utc(due_dt), request_id or None))
             lid = cur.lastrowid
@@ -1059,7 +1188,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def list_sessions(self):
         with connect() as db:
-            rows = [dict(r) for r in db.execute("SELECT * FROM lab_sessions ORDER BY start_at")]
+            rows = [dict(r) for r in db.execute("SELECT * FROM lab_sessions WHERE status<>'cancelled' ORDER BY start_at")]
         return self.send(200, rows)
 
     def list_requests(self, s):
@@ -1081,9 +1210,14 @@ class Handler(BaseHTTPRequestHandler):
         data = self.json_body()
         session_id = safe_int(data.get("session_id"), -1, 1)
         name = clean(data.get("equipment_name"), 120, True)
-        qty = safe_int(data.get("requested_qty"), 0, 1, 500)
+        qty = safe_int(data.get("requested_qty"), 0)
+        if not 1 <= qty <= 500:
+            raise Error(400, "1–500 ширхэг хүсэх боломжтой.")
         with connect() as db:
-            session = db.execute("SELECT * FROM lab_sessions WHERE id=?", (session_id,)).fetchone()
+            db.execute("BEGIN IMMEDIATE")
+            if not qty or not db.execute("SELECT 1 FROM equipment WHERE name=? AND status<>'retired'", (name,)).fetchone():
+                raise Error(400, "Төхөөрөмжийн нэр болон тоог шалгана уу.")
+            session = db.execute("SELECT * FROM lab_sessions WHERE status<>'cancelled' AND id=?", (session_id,)).fetchone()
             if not session:
                 raise Error(404, "Хичээлийн session олдсонгүй.")
             if parse_iso(session["start_at"]) <= utc_now():
@@ -1105,12 +1239,22 @@ class Handler(BaseHTTPRequestHandler):
         if status == "pending":
             raise Error(400, "Хүсэлтийг буцаан хүлээлгийн төлөвт оруулахгүй.")
         with connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             req = db.execute("SELECT r.*,u.first_name,u.last_name FROM requests r JOIN users u ON u.id=r.requested_by WHERE r.id=?", (rid,)).fetchone()
             if not req:
                 raise Error(404, "Төхөөрөмжийн хүсэлт олдсонгүй.")
             if req["status"] != "pending":
                 raise Error(409, "Энэ хүсэлтийн төлөв аль хэдийн шийдэгдсэн байна.")
-            approved_qty = safe_int(data.get("approved_qty"), req["requested_qty"], 1, req["requested_qty"]) if status == "approved" else 0
+            approved_qty = safe_int(data.get("approved_qty",req["requested_qty"])) if status == "approved" else 0
+            if status == "approved" and not 1 <= approved_qty <= req["requested_qty"]:
+                raise Error(400, "Батлах тоог шалгана уу.")
+            if status == "approved":
+                slot = db.execute("SELECT * FROM lab_sessions WHERE id=?", (req["session_id"],)).fetchone()
+                if slot["status"] == "cancelled" or slot["end_at"] <= iso_utc():
+                    raise Error(409, "Хичээл дууссан эсвэл цуцлагдсан.")
+                free = planning.free_units(db, req["equipment_name"], slot["start_at"], slot["end_at"])
+                if approved_qty > free:
+                    raise Error(409, f"Энэ цагт {free} ширхэг сул байна.")
             reason = clean(data.get("reason", ""), 300)
             if status == "rejected" and not reason:
                 reason = "Энэ хүсэлтийг одоогоор батлах боломжгүй байна."
@@ -1195,13 +1339,14 @@ class Handler(BaseHTTPRequestHandler):
             rows = db.execute("""SELECT p.*,s.course,s.lab_no,s.start_at,s.end_at,
                                       COALESCE((SELECT COUNT(*) FROM equipment e WHERE e.name=p.equipment_name AND e.status='available'),0) available_now
                                FROM predictions p JOIN lab_sessions s ON s.id=p.session_id
-                               WHERE s.start_at >= ? AND p.id IN (SELECT MAX(id) FROM predictions GROUP BY session_id,equipment_name) ORDER BY s.start_at,p.equipment_name""", (iso_utc(),)).fetchall()
+                               WHERE s.start_at >= ? AND s.status<>'cancelled' AND p.generated_at>s.revised_at AND p.id IN (SELECT MAX(id) FROM predictions GROUP BY session_id,equipment_name) ORDER BY s.start_at,p.equipment_name""", (iso_utc(),)).fetchall()
+            rows = [dict(r, free_at_start=planning.free_units(db,r["equipment_name"],r["start_at"],r["end_at"])) for r in rows]
         out = []
         for r in rows:
             x = dict(r)
             # A data-coverage score is a reliability signal, not a probability.
             x["data_confidence"] = min(98, 55 + x["data_points"] * 4)
-            x["status"] = "low" if x["processed_qty"] <= x["available_now"] else "warning"
+            x["status"] = "low" if x["processed_qty"] <= x["free_at_start"] else "warning"
             x["status_label"] = "Хангалттай" if x["status"] == "low" else "Анхаарах"
             out.append(x)
         return self.send(200, out)
@@ -1212,7 +1357,7 @@ class Handler(BaseHTTPRequestHandler):
                                                        s.course,s.lab_no,s.start_at
                                                 FROM recommendations r JOIN predictions p ON p.id=r.prediction_id
                                                 JOIN lab_sessions s ON s.id=p.session_id
-                                                WHERE s.start_at >= ? AND p.id IN (SELECT MAX(id) FROM predictions GROUP BY session_id,equipment_name) ORDER BY CASE r.priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,s.start_at""", (iso_utc(),))]
+                                                WHERE s.start_at >= ? AND s.status<>'cancelled' AND p.generated_at>s.revised_at AND p.id IN (SELECT MAX(id) FROM predictions GROUP BY session_id,equipment_name) ORDER BY CASE r.priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,s.start_at""", (iso_utc(),))]
         return self.send(200, rows)
 
     def update_recommendation_status(self, s, rid):
@@ -1247,7 +1392,7 @@ class Handler(BaseHTTPRequestHandler):
                                                     MAX(p.processed_qty) processed_qty,
                                                     MAX(COALESCE((SELECT COUNT(*) FROM equipment e WHERE e.name=p.equipment_name AND e.status='available'),0)) available
                                              FROM predictions p JOIN lab_sessions s ON s.id=p.session_id
-                                             WHERE s.start_at >= ? AND p.id IN (SELECT MAX(id) FROM predictions GROUP BY session_id,equipment_name) GROUP BY p.equipment_name ORDER BY processed_qty DESC LIMIT 4""", (iso_utc(),))]
+                                             WHERE s.start_at >= ? AND s.status<>'cancelled' AND p.generated_at>s.revised_at AND p.id IN (SELECT MAX(id) FROM predictions GROUP BY session_id,equipment_name) GROUP BY p.equipment_name ORDER BY processed_qty DESC LIMIT 4""", (iso_utc(),))]
         with connect() as db:
             self.ensure_notifications(db, s["id"])
             alerts = [dict(r) for r in db.execute("SELECT id,title,message,severity,created_at,read_at,entity_type,entity_id FROM notifications WHERE user_id=? ORDER BY read_at IS NOT NULL,id DESC LIMIT 5", (s["id"],))]
@@ -1388,7 +1533,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if role in ("admin", "staff"):
             threshold = safe_int(settings.get("low_stock_threshold"), 2, 0, 99)
-            low_items = db.execute("SELECT name,COUNT(*) available_count FROM equipment WHERE status='available' GROUP BY name HAVING COUNT(*)<=? ORDER BY available_count ASC", (threshold,)).fetchall()
+            low_items = db.execute("SELECT name,SUM(status='available') available_count FROM equipment WHERE status<>'retired' GROUP BY name HAVING available_count<=? ORDER BY available_count ASC", (threshold,)).fetchall()
             for item in low_items:
                 fp = f"low:{item['name']}:{datetime.now(timezone.utc).date()}"
                 db.execute("INSERT OR IGNORE INTO notifications(user_id,kind,title,message,severity,fingerprint,entity_type) VALUES(?,?,?,?,?,?,?)", (uid, "stock", "Төхөөрөмж цөөн үлдсэн", f"{item['name']} одоогоор {item['available_count']} ширхэг боломжтой байна.", "warning", fp, "equipment"))
@@ -1396,7 +1541,7 @@ class Handler(BaseHTTPRequestHandler):
             for item in maintenance:
                 fp = f"maintenance:{item['id']}"
                 db.execute("INSERT OR IGNORE INTO notifications(user_id,kind,title,message,severity,fingerprint,entity_type) VALUES(?,?,?,?,?,?,?)", (uid, "maintenance", "Засвар үйлчилгээ шаардлагатай", f"{item['name']} дээр засвар үйлчилгээний ажил нээлттэй байна.", "warning" if item["priority"] != "critical" else "critical", fp, "maintenance"))
-            recs = db.execute("SELECT r.id,p.equipment_name,r.shortage_qty FROM recommendations r JOIN predictions p ON p.id=r.prediction_id JOIN lab_sessions s ON s.id=p.session_id WHERE r.shortage_qty>0 AND r.decision_status='open' AND s.start_at>=? AND p.id IN (SELECT MAX(id) FROM predictions GROUP BY session_id,equipment_name) LIMIT 5", (iso_utc(),)).fetchall()
+            recs = db.execute("SELECT r.id,p.equipment_name,r.shortage_qty FROM recommendations r JOIN predictions p ON p.id=r.prediction_id JOIN lab_sessions s ON s.id=p.session_id WHERE r.shortage_qty>0 AND r.decision_status='open' AND s.start_at>=? AND s.status<>'cancelled' AND p.generated_at>s.revised_at AND p.id IN (SELECT MAX(id) FROM predictions GROUP BY session_id,equipment_name) LIMIT 5", (iso_utc(),)).fetchall()
             for r in recs:
                 fp = f"rec:{r['id']}"
                 db.execute("INSERT OR IGNORE INTO notifications(user_id,kind,title,message,severity,fingerprint) VALUES(?,?,?,?,?,?)", (uid, "demand", "Хэрэгцээ нэмэгдэх төлөвтэй", f"{r['equipment_name']} дээр {r['shortage_qty']} ширхэгийн дутагдал байж болзошгүй.", "critical", fp))
@@ -1422,6 +1567,8 @@ class Handler(BaseHTTPRequestHandler):
     def handle_request(self):
         try:
             self.dispatch()
+        except planning.PlanningError as e:
+            self.send(e.code, {"error": str(e)})
         except Error as e:
             self.send(e.code, {"error": e.message})
         except sqlite3.IntegrityError as e:
@@ -1447,6 +1594,18 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=int(os.environ.get("LAB_PORT", "8000")))
     args = parser.parse_args()
     initialize(args.demo)
+    interval = int(os.getenv("LAB_ML_MINUTES", "0"))
+    if interval > 0:
+        def schedule_batches():
+            from ml_pipeline import run_batch
+            while True:
+                time.sleep(60 * interval)
+                with ML_LOCK:
+                    try:
+                        run_batch(DB)
+                    except Exception:
+                        traceback.print_exc()
+        threading.Thread(target=schedule_batches, daemon=True).start()
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     httpd.daemon_threads = True
     shown = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
