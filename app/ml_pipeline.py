@@ -101,8 +101,13 @@ def run_batch(db_path: str | Path):
     try:
         now = utc_now()
         cutoff = iso_utc(now)
-        hist = db.execute("SELECT * FROM demand_history ORDER BY session_date,id").fetchall()
-        upcoming = db.execute("SELECT * FROM lab_sessions WHERE start_at>=? ORDER BY start_at", (cutoff,)).fetchall()
+        import planning
+        planning.collect(db, cutoff)
+        hist = db.execute("""SELECT * FROM demand_history WHERE forecast_cutoff<=?
+                          AND session_date<=? ORDER BY session_date,id""", (cutoff, cutoff[:10])).fetchall()
+        real = [r for r in hist if r['source'] != 'synthetic_demo']
+        hist = real or hist
+        upcoming = db.execute("SELECT * FROM lab_sessions WHERE status<>'cancelled' AND start_at>=? ORDER BY start_at", (cutoff,)).fetchall()
         horizon_row = db.execute("SELECT value FROM app_settings WHERE key='prediction_horizon_days'").fetchone()
         horizon_days = int(horizon_row[0]) if horizon_row else 7
         # Microseconds keep two quick consecutive runs from colliding on the
@@ -111,8 +116,8 @@ def run_batch(db_path: str | Path):
 
         enriched = _add_history_features(hist)
         equipment_types = sorted({r["equipment_name"] for r in enriched})
-        if not equipment_types:
-            equipment_types = sorted({r["name"] for r in db.execute("SELECT DISTINCT name FROM equipment WHERE status <> 'retired'")})
+        equipment_types = sorted(set(equipment_types) | {r["name"] for r in db.execute(
+            "SELECT DISTINCT name FROM equipment WHERE status <> 'retired'")})
 
         metrics = {}
         selected_name = "Rule baseline"
@@ -225,7 +230,7 @@ def run_batch(db_path: str | Path):
         test_rows = len(enriched) - split if split else 0
         if not metrics:
             metrics["Rule baseline"] = (None, None, None)
-        for model_name, (mae, rmse, bias) in metrics.items():
+        for model_name, (mae, rmse, bias) in sorted(metrics.items(), key=lambda item: item[0] == selected_name):
             note = selection_note if model_name == selected_name else "Туршилтын харьцуулалтын үзүүлэлт; test set-ийг нэг удаа ашиглав."
             db.execute(
                 "INSERT INTO model_runs(generated_at,forecast_cutoff,data_version,model_name,train_rows,test_rows,mae,rmse,bias,status,note) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -239,9 +244,6 @@ def run_batch(db_path: str | Path):
         inserted = 0
 
         history_by_type = {name: [r for r in enriched if r["equipment_name"] == name] for name in equipment_types}
-        available_by_type = {
-            r["name"]: r["n"] for r in db.execute("SELECT name, COUNT(*) n FROM equipment WHERE status='available' GROUP BY name")
-        }
         for session in upcoming:
             start = datetime.fromisoformat(session["start_at"].replace("Z", "+00:00"))
             days_until = (start - now).total_seconds() / 86400
@@ -283,7 +285,7 @@ def run_batch(db_path: str | Path):
                     (session["id"], name, raw, processed, low, high, cutoff, cutoff, horizon_days, method, version, data_version, len(matching_hist)),
                 )
                 pid = cur.lastrowid
-                available = available_by_type.get(name, 0)
+                available = planning.free_units(db, name, session["start_at"], session["end_at"])
                 shortage = max(0, processed - available)
                 priority = "critical" if shortage >= 3 else "high" if shortage > 0 else "low"
                 if shortage > 0:

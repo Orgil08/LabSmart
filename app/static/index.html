@@ -7,7 +7,11 @@
   <meta name="theme-color" content="#071426">
   <title>LabSmart · Лабораторийн төхөөрөмжийн ухаалаг удирдлага</title>
   <link rel="stylesheet" href="/style.css">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg">
+  <link rel="stylesheet" href="/workspace.css">
   <script defer src="/app.js"></script>
+  <script defer src="/workspace.js"></script>
 </head>
 <body>
   <a class="skip-link" href="#mainContent">Үндсэн хэсэг рүү алгасах</a>
@@ -102,7 +106,7 @@
           <label>Нууц үг<div class="password-field"><input id="registerPassword" name="password" type="password" required minlength="8" maxlength="128" autocomplete="new-password" placeholder="Хамгийн багадаа 8 тэмдэгт"><button type="button" class="input-action" data-toggle-password="registerPassword" aria-label="Нууц үгийг харах">◉</button></div></label>
           <div class="strength-meter" aria-live="polite"><div><span id="strengthBar"></span></div><strong id="strengthLabel">Нууц үгийн хүчийг шалгаж байна</strong></div>
           <label>Нууц үг давтах<input name="confirm" type="password" required minlength="8" maxlength="128" autocomplete="new-password" placeholder="Нууц үгээ дахин оруулна уу"></label>
-          <label>Хэрэглэгчийн төрөл<select name="user_type"><option value="student">Оюутан</option><option value="staff">Багш / Лабораторийн ажилтан</option></select></label>
+          <p>Шинэ бүртгэл оюутны эрхтэй. Багш, ажилтны эрхийг админ олгоно.</p>
           <label>Байгууллага / лабораторийн нэр<input name="organization" required autocomplete="organization" placeholder="МУИС · Лаборатори"></label>
           <p id="registerError" class="form-error" role="alert"></p>
           <button id="registerSubmit" class="primary-button large" type="submit"><span class="button-label">Бүртгэл үүсгэх</span><span class="button-spinner" hidden></span></button>
@@ -146,16 +150,20 @@
       <header class="topbar">
         <div class="topbar-left"><button class="icon-button mobile-only" data-open-sidebar aria-label="Цэс нээх">☰</button><div id="breadcrumb" class="breadcrumb">Dashboard</div></div>
         <div class="topbar-actions">
+          <button id="palette" class="icon-button" aria-label="Хайх Ctrl K">⌕</button>
+          <button id="themeSwitch" class="icon-button" aria-label="Өнгө солих">◐</button>
           <button class="notification-button" data-nav="notifications" aria-label="Мэдэгдлүүд"><span>♢</span><i id="notificationCount" hidden>0</i></button>
           <button class="top-avatar" data-nav="profile" id="topAvatar">L</button>
         </div>
       </header>
 
+      <nav id="dock" aria-label="Шуурхай цэс"><button data-nav="dashboard">Нүүр</button><button data-nav="equipment">Нөөц</button><button data-nav="qr">QR</button><button data-nav="schedule">Хуваарь</button><button data-nav="myloans">Минийх</button></nav>
       <main id="mainContent" class="content" tabindex="-1">
         <!-- Dashboard -->
         <section class="page" data-page="dashboard">
           <div class="page-head welcome-head"><div><span class="eyebrow">ӨНӨӨДРИЙН ТӨЛӨВ</span><h1>Сайн байна уу, <span id="greetingName">LabSmart</span> 👋</h1><p>Лабораторийн төхөөрөмжийн өнөөдрийн байдлыг эндээс хараарай.</p></div><div class="head-actions"><button class="secondary-button" data-nav="equipment">Төхөөрөмж хайх</button><button class="primary-button" data-nav="qr">QR ашиглах</button></div></div>
           <div class="kpi-grid" id="dashboardKpis"></div>
+          <form class="askStock" id="askStock"><label for="stockQuestion">Нөөцийн туслах</label><input id="stockQuestion" required placeholder="Маргааш 14 цагт 3 ширхэг мультиметр сул уу?"><button class="primary-button">Шалгах</button><output id="stockAnswer" aria-live="polite"></output></form>
           <div class="dashboard-grid">
             <article class="panel chart-panel wide"><div class="panel-head"><div><h2>Төхөөрөмжийн ашиглалт</h2><p>Сүүлийн 7 хоногт хийсэн олголтын хөдөлгөөн</p></div><span class="panel-badge">7 хоног</span></div><div id="utilizationChart" class="chart-area"></div></article>
             <article class="panel chart-panel"><div class="panel-head"><div><h2>Төхөөрөмжийн төлөв</h2><p>Одоогийн бодит бүртгэл</p></div></div><div id="statusChart" class="donut-area"></div></article>
@@ -173,6 +181,8 @@
         <!-- Equipment -->
         <section class="page" data-page="equipment" hidden>
           <div class="page-head"><div><span class="eyebrow">ЛАБОРАТОРИЙН НӨӨЦ</span><h1>Төхөөрөмжүүд</h1><p>Лабораторид байгаа төхөөрөмжүүдийг эндээс хайж, хараад, авах боломжтой.</p></div><div class="head-actions"><button class="secondary-button" data-nav="qr">QR авах / буцаах</button><button id="addEquipment" class="primary-button role-admin">＋ Төхөөрөмж нэмэх</button></div></div>
+          <div class="tools"><button id="viewMode" class="secondary-button">▦ Карт</button><button id="byRoom" class="secondary-button">Байршлаар</button><button id="showHealth" class="secondary-button role-professional">Үзлэг төлөвлөх</button></div>
+          <div id="equipmentCards" class="tiles" hidden></div>
           <div id="equipmentSummary" class="mini-stat-strip"></div>
           <section class="panel">
             <div class="filter-bar"><div class="search-box"><span>⌕</span><input id="equipmentSearch" placeholder="Төхөөрөмж хайх..." aria-label="Төхөөрөмж хайх"></div><select id="equipmentCategory" aria-label="Ангилал"><option value="">Бүх ангилал</option></select><select id="equipmentLocation" aria-label="Байршил"><option value="">Бүх байршил</option></select><select id="equipmentStatus" aria-label="Төлөв"><option value="">Бүх төлөв</option><option value="available">Боломжтой</option><option value="in_use">Ашиглаж байна</option><option value="maintenance">Засварт</option><option value="damaged">Гэмтсэн</option><option value="lost">Алдагдсан</option><option value="retired">Идэвхгүй</option></select><button id="resetEquipmentFilters" class="icon-button" title="Шүүлтүүр цэвэрлэх" aria-label="Шүүлтүүр цэвэрлэх">↻</button></div>
@@ -209,13 +219,20 @@
         <!-- Schedule -->
         <section class="page" data-page="schedule" hidden>
           <div class="page-head"><div><span class="eyebrow">ХИЧЭЭЛИЙН ТӨЛӨВЛӨЛТ</span><h1>Хичээлийн хуваарь</h1><p>Ирэх лабораторийн session болон төхөөрөмжийн хэрэгцээг нэг дор харна.</p></div><button class="primary-button" data-nav="demand">Хэрэгцээг харах</button></div>
-          <section class="panel"><div class="panel-head"><div><h2>Ирэх session-ууд</h2><p>Огноо, хичээл, оюутны тоо болон багийн төлөвлөгөө.</p></div></div><div class="table-wrap"><table><thead><tr><th>ХИЧЭЭЛ</th><th>LAB</th><th>ЭХЛЭХ</th><th>ОЮУТАН</th><th>БАГ</th><th>ТӨЛӨВ</th></tr></thead><tbody id="scheduleRows"></tbody></table></div><div id="scheduleEmpty" class="state-block" hidden><div class="empty-icon">□</div><b>Одоогоор хуваарь байхгүй.</b></div></section>
+          <div class="tools"><input id="day" type="date" aria-label="Өдрөөр шүүх"><button class="secondary-button" id="allDays">Бүх өдөр</button>
+          <button class="primary-button role-professional" id="addSlot">＋ Хичээл</button>
+          <a class="secondary-button role-professional" href="/api/schedule.xlsx" download="schedule.xlsx">Excel татах</a>
+          <label class="secondary-button role-professional">Excel оруулах<input id="importSlots" type="file" accept=".xlsx" hidden></label></div>
+          <div id="week" class="week"></div>
+          <section class="panel"><div class="panel-head"><div><h2>Лабораторийн хичээлүүд</h2><p>Огноо, хичээл, оюутны тоо болон багийн төлөвлөгөө.</p></div></div><div class="table-wrap"><table><thead><tr><th>ХИЧЭЭЛ</th><th>LAB</th><th>ЭХЛЭХ</th><th>ОЮУТАН</th><th>БАГ</th><th>ТӨЛӨВ</th><th>ҮЙЛДЭЛ</th></tr></thead><tbody id="scheduleRows"></tbody></table></div><div id="scheduleEmpty" class="state-block" hidden><div class="empty-icon">□</div><b>Одоогоор хуваарь байхгүй.</b></div></section>
         </section>
 
         <!-- Demand -->
         <section class="page" data-page="demand" hidden>
           <div class="page-head"><div><span class="eyebrow">ТӨЛӨВЛӨЛТ</span><h1>Ирээдүйн хэрэгцээ</h1><p>Өмнөх ашиглалтад үндэслэн ирэх өдрүүдэд ямар төхөөрөмж илүү хэрэг болохыг тооцоолж байна.</p></div><div class="head-actions"><button class="secondary-button" data-nav="schedule">Хуваарь</button><button class="secondary-button" data-run-ml>Таамгийг шинэчлэх</button><button class="primary-button" data-nav="recommendations">Зөвлөмж харах</button></div></div>
           <div class="info-banner"><span class="banner-icon">↗</span><div><b>Энэ бол төлөвлөлтийн туслах мэдээлэл.</b><p>Таамгийг одоогийн нөөцтэй хамт харуулж, хомсдол үүсэхээс өмнө бэлтгэл хийхэд тусална.</p></div></div>
+          <div class="tools"><input type="search" id="focusDemand" placeholder="Хичээл, төхөөрөмж, өрөө" aria-label="Таамаг хайх"><label><input id="onlyShort" type="checkbox"> Зөвхөн дутагдалтай</label>
+          <button class="secondary-button" id="prevDemand">←</button><span id="pageDemand" aria-live="polite"></span><button class="secondary-button" id="nextDemand">→</button></div>
           <div id="demandGrid" class="demand-grid"></div>
           <section class="panel advanced-panel"><button class="advanced-toggle" data-toggle-advanced="demandAdvanced"><span>Нэмэлт мэдээлэл</span><b>＋</b></button><div id="demandAdvanced" class="advanced-content" hidden><div class="advanced-grid"><div><span>Таамаглалын итгэлцэл</span><b>Түүхийн хамрах хүрээ</b></div><div><span>Ашигласан мэдээлэл</span><b>Өмнөх session-ууд</b></div><div><span>Загвар</span><b id="modelUsedLabel">—</b></div><div><span>Хугацаа</span><b>Ирэх 7 хоног</b></div><div><span>Анхаарах</span><b>Итгэлцэл нь магадлал гэсэн утга биш.</b></div></div><div class="model-eval"><div class="panel-head compact"><div><h2>Загварын харьцуулалтын тойм</h2><p>Сүүлийн batch-ийн хугацааны дараалалтай шалгалтын үр дүн.</p></div></div><div class="table-wrap"><table><thead><tr><th>ЗАГВАР</th><th>TRAIN</th><th>TEST</th><th>MAE</th><th>RMSE</th><th>BIAS</th></tr></thead><tbody id="modelSummaryRows"></tbody></table></div></div></div></section>
         </section>
@@ -223,12 +240,14 @@
         <!-- Recommendations -->
         <section class="page" data-page="recommendations" hidden>
           <div class="page-head"><div><span class="eyebrow">ШИЙДВЭР ГАРГАЛТ</span><h1>Ухаалаг зөвлөмж</h1><p>Юу болж байгаа, яагаад, цаашид юу хийхийг энгийн хэлээр тайлбарлана.</p></div></div>
+          <div class="tools"><button id="procurement" class="secondary-button">Нэмэлт нөөцийн тооцоо</button></div>
           <div id="recommendationList" class="recommendation-list"></div>
         </section>
 
         <!-- Reports -->
         <section class="page" data-page="reports" hidden>
           <div class="page-head"><div><span class="eyebrow">ТАЙЛАН</span><h1>Ашиглалт & тайлан</h1><p>Төхөөрөмжийн ашиглалт, буцаалт, засвар болон хэрэглээний тоймыг хараарай.</p></div><button id="exportReport" class="secondary-button">↓ Тайлан татах</button></div>
+          <div class="tools"><a class="secondary-button" href="/api/inventory.xlsx" download="inventory.xlsx">Нөөц · Excel</a><button class="secondary-button" id="printReport">Хэвлэх / PDF</button><button class="secondary-button" id="compare">Таамаг ба бодит хүсэлт</button></div>
           <div id="reportKpis" class="kpi-grid report-kpis"></div>
           <div class="dashboard-grid secondary-grid"><article class="panel"><div class="panel-head"><div><h2>Хамгийн их ашиглагдсан</h2><p>Олголтын тоогоор</p></div></div><div id="topUsed" class="ranking-list"></div></article><article class="panel"><div class="panel-head"><div><h2>Хамгийн бага ашиглагдсан</h2><p>Нөөцийн дахин хуваарилалтыг шалгахад тусална</p></div></div><div id="lowUsed" class="ranking-list"></div></article></div>
           <div class="dashboard-grid secondary-grid"><article class="panel"><div class="panel-head"><div><h2>Буцаалтын мэдээлэл</h2><p>Нээлттэй болон хугацаа хэтэрсэн олголт</p></div></div><div id="loanReport" class="table-list"></div></article><article class="panel"><div class="panel-head"><div><h2>Засварын мэдээлэл</h2><p>Сүүлийн засварын бүртгэл</p></div></div><div id="maintenanceReport" class="table-list"></div></article></div>
@@ -238,7 +257,7 @@
         <!-- Operations -->
         <section class="page" data-page="operations" hidden>
           <div class="page-head"><div><span class="eyebrow">НЭГДСЭН ХЯНАЛТ</span><h1>Аудит ба засвар</h1><p>Хэн, юу хийсэн болон ямар төхөөрөмж засварт байгааг ойлгомжтойгоор хянаарай.</p></div></div>
-          <div class="tab-list" role="tablist"><button class="tab active" data-tab="auditTab">Үйлдлийн түүх</button><button class="tab role-professional" data-tab="maintenanceTab">Засвар үйлчилгээ</button></div>
+          <div class="tools"><button id="damageList" class="secondary-button">Гэмтлийн мэдээлэл</button></div><div class="tab-list" role="tablist"><button class="tab active" data-tab="auditTab">Үйлдлийн түүх</button><button class="tab role-professional" data-tab="maintenanceTab">Засвар үйлчилгээ</button></div>
           <div id="auditTab" class="tab-panel active"><section class="panel"><div class="panel-head"><div><h2>Сүүлийн үйлдлүүд</h2><p>Нэмэх, өөрчлөх, авах, буцаах зэрэг үйлдлийн түүх.</p></div></div><div id="auditList" class="audit-list"></div></section></div>
           <div id="maintenanceTab" class="tab-panel" hidden><div class="panel-head standalone"><div><h2>Засвар үйлчилгээ</h2><p>Засвар шаардлагатай төхөөрөмжүүд болон ажлын явц.</p></div><button id="addMaintenance" class="primary-button role-professional">＋ Засвар бүртгэх</button></div><div class="dashboard-grid secondary-grid"><section class="panel"><div id="maintenanceList" class="maintenance-list"></div></section><section class="panel maintenance-form-panel" id="maintenanceFormPanel" hidden><div class="panel-head"><div><h2>Засварын бүртгэл</h2><p>Асуудал болон төлөвлөгөөний мэдээлэл.</p></div></div><form id="maintenanceForm" class="stack-form"><label>Төхөөрөмж<select name="equipment_id" id="maintenanceEquipment"></select></label><label>Асуудлын тайлбар<textarea name="issue" required maxlength="300" rows="4" placeholder="Ямар асуудал илэрсэн бэ?"></textarea></label><label>Эрэмбэ<select name="priority"><option value="medium">Дунд</option><option value="high">Өндөр</option><option value="critical">Яаралтай</option><option value="low">Бага</option></select></label><label>Төлөвлөсөн огноо<input name="scheduled_at" type="datetime-local"></label><p id="maintenanceError" class="form-error"></p><button class="primary-button" type="submit">Хадгалах</button></form></section></div></div>
         </section>
@@ -273,7 +292,7 @@
   <!-- MODALS -->
   <dialog id="publicCatalog" class="modal large-modal"><div class="modal-head"><div><span class="eyebrow">НЭЭЛТТЭЙ КАТАЛОГ</span><h2>Төхөөрөмжүүд</h2><p>Нэвтрэхгүйгээр боломжтой төхөөрөмжийн ерөнхий мэдээллийг хараарай.</p></div><button class="icon-button" data-close-dialog aria-label="Хаах">×</button></div><div class="catalog-search"><div class="search-box"><span>⌕</span><input id="publicSearch" placeholder="Төхөөрөмж хайх..."></div></div><div id="publicEquipmentGrid" class="public-equipment-grid"></div></dialog>
 
-  <dialog id="forgotDialog" class="modal"><form id="forgotForm" class="stack-form"><div class="modal-head"><div><span class="eyebrow">НУУЦ ҮГ</span><h2>Нууц үгээ сэргээх</h2></div><button type="button" class="icon-button" data-close-dialog aria-label="Хаах">×</button></div><label>И-мэйл<input name="email" type="email" required placeholder="you@example.com"></label><p class="helper">Сургалтын локал хувилбарт имэйл хүргэлт холбогдоогүй тул хүсэлтийг админд дамжуулсан төлөвөөр бүртгэнэ.</p><p id="forgotMessage" class="form-success" role="status"></p><div class="modal-actions"><button type="button" class="secondary-button" data-close-dialog>Болих</button><button class="primary-button" type="submit">Сэргээх хүсэлт илгээх</button></div></form></dialog>
+  <dialog id="forgotDialog" class="modal"><form id="forgotForm" class="stack-form"><div class="modal-head"><div><span class="eyebrow">НУУЦ ҮГ</span><h2>Нууц үгээ сэргээх</h2></div><button type="button" class="icon-button" data-close-dialog aria-label="Хаах">×</button></div><label>И-мэйл<input name="email" type="email" required placeholder="you@example.com"></label><p class="helper">Бүртгэлтэй имэйлээ оруулна уу. Имэйл үйлчилгээ холбогдоогүй үед админ хүсэлтийг хянана.</p><p id="forgotMessage" class="form-success" role="status"></p><div class="modal-actions"><button type="button" class="secondary-button" data-close-dialog>Болих</button><button class="primary-button" type="submit">Сэргээх хүсэлт илгээх</button></div></form></dialog>
 
   <dialog id="onboardingDialog" class="modal onboarding-modal"><div class="onboarding-stepper"><span class="active"></span><span></span><span></span><span></span></div><div class="onboarding-icon">L</div><span class="eyebrow">ТҮРХЭН ТАНИЛЦЪЯ</span><h2 id="onboardingTitle">LabSmart гэж юу вэ?</h2><p id="onboardingText">Лабораторийн төхөөрөмжөө олох, авах, буцаах болон хэрэгцээгээ төлөвлөхөд тусална.</p><div class="onboarding-actions"><button class="secondary-button" data-skip-onboarding>Алгасах</button><button class="primary-button" data-next-onboarding>Эхлэх →</button></div></dialog>
 
@@ -294,5 +313,6 @@
   <dialog id="toastDialog" class="toast-dialog" aria-live="polite"><div id="toastIcon" class="toast-icon">✓</div><div><b id="toastTitle">Амжилттай</b><p id="toastMessage"></p></div></dialog>
 
   <datalist id="categories"></datalist><datalist id="locations"></datalist>
+<dialog class="modal" id="workBox"><div class="modal-head"><h2 id="workTitle"></h2><button class="icon-button" data-close-dialog aria-label="Хаах">×</button></div><div id="workBody"></div><p class="form-error" role="alert" id="workError"></p></dialog>
 </body>
 </html>

@@ -122,7 +122,7 @@ class LabSmartTests(unittest.TestCase):
         self.assertEqual(login[1]['role'], 'student')
         self.assertEqual(self.req('/equipment', 'POST', self.equipment_payload('STU-001'))[0], 403)
 
-    def test_05_staff_registration_role(self):
+    def test_05_staff_requires_admin_approval(self):
         payload = {
             'first_name': 'Ажилтан', 'last_name': 'Демо', 'email': 'staff@example.com',
             'password': 'StrongPass123!', 'confirm': 'StrongPass123!', 'user_type': 'staff',
@@ -131,9 +131,9 @@ class LabSmartTests(unittest.TestCase):
         self.assertEqual(self.req('/register', 'POST', payload)[0], 201)
         code, data = self.req('/login', 'POST', {'email': payload['email'], 'password': payload['password']})
         self.assertEqual(code, 200)
-        self.assertEqual(data['role'], 'staff')
+        self.assertEqual(data['role'], 'student')  # Staff access requires admin approval.
         self.csrf = data['csrf']
-        self.assertEqual(self.req('/maintenance')[0], 200)
+        self.assertEqual(self.req('/maintenance')[0], 403)
 
     def test_06_admin_crud_and_history(self):
         self.login()
@@ -406,7 +406,7 @@ class LabSmartTests(unittest.TestCase):
         # A second decision on the same request is rejected.
         self.assertEqual(self.req(f'/requests/{created["id"]}/status', 'POST', {'status': 'rejected'})[0], 409)
         # Two available assets for the student to try.
-        ids = [self.req('/equipment', 'POST', self.equipment_payload(f'APPR-{i}'))[1]['id'] for i in range(2)]
+        ids = [self.req('/equipment', 'POST', dict(self.equipment_payload(f'APPR-{i}'), name='Микроскоп'))[1]['id'] for i in range(2)]
         self.client, self.csrf = viewer_client, viewer_csrf
         self.assertEqual(self.req('/loans', 'POST', {'equipment_id': ids[0], 'due_at': self.due(), 'request_id': created['id']})[0], 201)
         self.assertEqual(self.req('/loans', 'POST', {'equipment_id': ids[1], 'due_at': self.due(), 'request_id': created['id']})[0], 409)
@@ -417,6 +417,100 @@ class LabSmartTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 404)
         codes = [self.req('/password-reset', 'POST', {'email': f'spam{i}@example.com'})[0] for i in range(8)]
         self.assertIn(429, codes)
+
+
+
+    def slot(self, room, days=33, hour=9):
+        d = (datetime.now(timezone.utc)+timedelta(days=days)).replace(hour=hour,minute=0,second=0,microsecond=0)
+        return dict(course='Туршилт',lab_no=room,start_at=d.isoformat(),end_at=(d+timedelta(hours=1)).isoformat(),
+                    planned_teams=3,planned_students=9,semester_week=5)
+
+    def test_29_schedule_permissions(self):
+        self.login('viewer','LabViewer2026!')
+        for path in ('/sessions','/sessions/1/cancel','/count'):
+            self.assertEqual(self.req(path,'POST',self.slot('X'))[0],403)
+        for path in ('/damage','/health-scores','/inventory.xlsx','/comparison'):
+            self.assertEqual(self.req(path)[0],403)
+
+    def test_30_schedule_transactions(self):
+        self.login()
+        row=self.slot('ROOM-A')
+        self.assertEqual(self.req('/sessions','POST',{'rows':[row,row]})[0],409)
+        code,result=self.req('/sessions','POST',row)
+        self.assertEqual(code,201)
+        path='/sessions/'+str(result['ids'][0])
+        self.assertEqual(self.req('/sessions','POST',self.slot('room-a'))[0],409)
+        self.assertEqual(self.req('/sessions','POST',self.slot('ROOM-A',hour=10))[0],201)
+        self.assertEqual(self.req(path,'PUT',self.slot('ROOM-B'))[0],200)
+        self.assertEqual(self.req(path+'/cancel','POST',{})[0],200)
+        self.assertNotIn(result['ids'][0],[x['id'] for x in self.req('/sessions')[1]])
+        self.assertEqual(self.req('/sessions','POST',dict(row,planned_teams=100))[0],400)
+
+    def test_31_reservation_capacity_and_type(self):
+        self.login()
+        name='Тусгай багаж'
+        eid=self.req('/equipment','POST',dict(self.equipment_payload('PLAN-01'),name=name))[1]['id']
+        for room,expected in [('R1',200),('R2',409)]:
+            sid=self.req('/sessions','POST',self.slot(room,days=2))[1]['ids'][0]
+            rid=self.req('/requests','POST',dict(session_id=sid,equipment_name=name,requested_qty=1))[1]['id']
+            self.assertEqual(self.req(f'/requests/{rid}/status','POST',dict(status='approved',approved_qty=1))[0],expected)
+            if expected==200:
+                first=rid
+                self.assertEqual(self.req(f'/sessions/{sid}/cancel','POST',{})[0],409)
+        other=self.req('/equipment','POST',self.equipment_payload('PLAN-02'))[1]['id']
+        payload=dict(equipment_id=eid,due_at=self.slot('test',days=4)['end_at'])
+        self.assertEqual(self.req('/loans','POST',payload)[0],409)
+        self.assertEqual(self.req('/loans','POST',dict(payload,request_id=first,equipment_id=other))[0],409)
+        self.assertEqual(self.req('/loans','POST',dict(payload,request_id=first))[0],201)
+
+    def test_32_real_history_is_idempotent(self):
+        import sqlite3
+        self.login()
+        sid=self.req('/sessions','POST',self.slot('REAL'))[1]['ids'][0]
+        self.req('/requests','POST',dict(session_id=sid,equipment_name='Мультиметр',requested_qty=4))
+        with sqlite3.connect(self.db_path) as db:
+            row=self.slot('REAL',days=-2)
+            db.execute('UPDATE lab_sessions SET start_at=?,end_at=? WHERE id=?',(row['start_at'],row['end_at'],sid))
+        for _ in range(2):
+            result=self.req('/ml/run','POST',{})
+            self.assertEqual(result[0],200)
+            self.assertEqual(self.req('/ml/summary')[1]['latest']['model_name'],result[1]['model_name'])
+        with sqlite3.connect(self.db_path) as db:
+            self.assertEqual(db.execute('SELECT requested_qty FROM demand_history WHERE source=?',('request:'+str(sid),)).fetchall(),[(4,)])
+
+    def test_33_inventory_and_workbook(self):
+        import base64, services
+        self.login()
+        row=self.slot('XLSX')
+        xlsx=services.workbook(services.HEADERS,[[row[k] for k in services.HEADERS]])
+        self.assertEqual(self.req('/sessions','POST',{'xlsx':base64.b64encode(xlsx).decode()})[0],201)
+        with self.client.open(self.base+'/api/inventory.xlsx') as r:
+            self.assertEqual(r.read(2),b'PK')
+        item=self.req('/equipment')[1][0]
+        self.assertIn('<svg',self.req('/label/'+str(item['id']))[1])
+        self.assertEqual(self.req('/count','POST',{'code':item['code']})[0],200)
+        self.assertEqual(self.req('/damage','POST',{'id':item['id'],'note':'Шалгах'})[0],201)
+        self.assertEqual(self.req('/damage')[1][0]['note'],'Шалгах')
+        self.assertTrue(self.req('/health-scores')[1])
+
+    def test_34_email_token_is_single_use(self):
+        import sqlite3, services
+        from unittest.mock import patch
+        from planning import PlanningError
+        with sqlite3.connect(':memory:') as db:
+            db.row_factory=sqlite3.Row
+            db.execute("CREATE TABLE users(id INTEGER PRIMARY KEY,email TEXT,password TEXT)")
+            db.execute("INSERT INTO users VALUES(1,'test@example.org','old')")
+            services.setup(db)
+            with patch.object(services,'mail_enabled',return_value=True):
+                token=services.issue(db,1,'test@example.org','reset')
+            db.commit()
+            data={'token':token,'password':'new-password'}
+            self.assertEqual(services.redeem(db,data,lambda p:'hashed'),(1,'reset'))
+            db.commit()
+            self.assertEqual(db.execute("SELECT password FROM users").fetchone()[0],'hashed')
+            with self.assertRaises(PlanningError):
+                services.redeem(db,data,lambda p:'hashed')
 
 
 if __name__ == '__main__':
